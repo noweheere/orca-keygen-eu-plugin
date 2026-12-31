@@ -4,9 +4,9 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "KeyGen EU Studio"
-# description = "3D Parametric Key Generator Studio for Flipper Zero Key Copier EU (38 US/DACH/EU profiles, direct Flipper USB .keycopy import, one-click STL build plate handoff)."
+# description = "3D Parametric Key Generator Studio for Flipper Zero Key Copier EU (77 fixed profiles and 13 adjustable templates, direct Flipper USB .keycopy import, one-click STL build plate handoff)."
 # author = "noweheere"
-# version = "1.1.0"
+# version = "1.2.0"
 # ///
 """KeyGen EU Studio — Single-file OrcaSlicer Hub Pages plugin by noweheere.
 
@@ -17,9 +17,9 @@ Features:
 - Intercepts STL / SCAD / .keycopy exports from the embedded 3D Studio and
   sends exported STLs straight onto the active OrcaSlicer Prepare build plate
   (single-instance WM_COPYDATA on Windows, --single-instance on Linux/macOS).
-- Built-in Zero-Dependency Flipper Zero USB Serial Bridge (/api/flipper/*) so
+- Built-in Flipper Zero USB Serial Bridge (/api/flipper/*) so
   you can import .keycopy files directly from your Flipper Zero inside
-  OrcaSlicer's embedded WebView (no external Python packages required).
+  OrcaSlicer's embedded WebView (native on Windows, pyserial on other systems).
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import hashlib
 import http.server
 import json
 import os
+from pathlib import Path
 import re
 import socketserver
 import ssl
@@ -48,7 +49,7 @@ except ImportError:  # Allow standalone unit testing outside OrcaSlicer host
 
 
 PLUGIN_TAG = "KeyGen EU Studio"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 DEFAULT_REMOTE_URL = "https://keygen-eu.pages.dev/"
 ALLOWED_HOST_SUFFIXES = (".pages.dev",)
 ALLOWED_EXTERNAL_URLS = frozenset({
@@ -162,6 +163,8 @@ def _fetch_bytes(url: str, timeout: float = 15.0, max_bytes: int = MAX_HTML_BYTE
         headers={"User-Agent": f"OrcaSlicer-KeyGenEU/{PLUGIN_VERSION}"},
     )
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        if _normalize_remote_url(resp.geturl()) != _normalize_remote_url(url):
+            raise RuntimeError("Unexpected update origin.")
         chunks = []
         total = 0
         while True:
@@ -393,15 +396,16 @@ def flipper_list_keycopy_files() -> dict:
 
 
 def flipper_read_keycopy_file(path: str) -> dict:
-    clean_path = str(path or "").strip()
-    if not any(clean_path.startswith(d + "/") for d in KEYCOPY_DIRS) or ".." in clean_path:
-        raise RuntimeError(f"Refused to read non-keycopy path: {clean_path}")
-    label, out = _run_flipper_cli(f"storage read {clean_path}")
-    # Flipper CLI outputs "Size: 185\n<content>"
+    clean_path = str(path or "")
+    folder, _, name = clean_path.rpartition("/")
+    if folder not in KEYCOPY_DIRS or not re.fullmatch(r'[^/\\\x00-\x1f\x7f":]+\.keycopy', name, re.I):
+        raise RuntimeError("Expected a .keycopy file in a Key Copier directory.")
+    label, out = _run_flipper_cli(f'storage read "{clean_path}"')
     lines = out.splitlines()
-    if lines and lines[0].startswith("Size:"):
-        lines = lines[1:]
-    return {"ok": True, "device": label, "path": clean_path, "content": "\n".join(lines)}
+    size = lines and re.fullmatch(r"Size: (\d+)", lines[0])
+    if not size or not 0 < int(size[1]) <= 4096 or len(lines) < 2:
+        raise RuntimeError("Missing or invalid Key Copier file.")
+    return {"ok": True, "device": label, "path": clean_path, "content": "\n".join(lines[1:])}
 
 
 # --------------------------------------------------------------------------- #
@@ -683,7 +687,6 @@ class _LocalStudioServer:
         self._port = 0
         self._cached_patched_bytes: bytes | None = None
         self._cached_source = ""
-        self._startup_checked = False
 
     def ensure_started(self) -> int:
         with self._lock:
@@ -704,7 +707,17 @@ class _LocalStudioServer:
                     self.end_headers()
                     self.wfile.write(raw)
 
+                def _allowed(self):
+                    host = f"127.0.0.1:{server_ref._port}"
+                    origin = self.headers.get("Origin")
+                    if self.headers.get("Host") != host or (origin and origin != "http://" + host):
+                        self._send_json({"ok": False, "error": "Invalid origin."}, 403)
+                        return False
+                    return True
+
                 def do_GET(self):
+                    if not self._allowed():
+                        return
                     parsed = urllib.parse.urlparse(self.path)
                     qs = urllib.parse.parse_qs(parsed.query)
 
@@ -767,6 +780,8 @@ class _LocalStudioServer:
                     self._send_json({"ok": False, "error": "Not found"}, 404)
 
                 def do_POST(self):
+                    if not self._allowed():
+                        return
                     parsed = urllib.parse.urlparse(self.path)
                     qs = urllib.parse.parse_qs(parsed.query)
                     if parsed.path not in ("/api/load_model", "/api/save_file"):
@@ -782,8 +797,12 @@ class _LocalStudioServer:
                         cfg = server_ref._page.current_config()
                         root = _output_root(cfg)
                         fname = _sanitize_filename((qs.get("name") or ["key.stl"])[0])
+                        allowed = (".stl", ".3mf", ".obj") if parsed.path == "/api/load_model" else (".keycopy", ".scad")
+                        if not fname.lower().endswith(allowed) or len(body) != length:
+                            self._send_json({"ok": False, "error": "Invalid export."}, 400)
+                            return
                         dest = os.path.join(root, fname)
-                        with open(dest, "wb") as f:
+                        with open(dest, "xb") as f:
                             f.write(body)
 
                         loaded = False
@@ -814,76 +833,47 @@ class _LocalStudioServer:
             text = text + "\n" + INJECTED_BRIDGE_SCRIPT
         return text.encode("utf-8")
 
-    def _fetch_remote(self) -> bytes:
+    def _load_verified(self, refresh: bool) -> tuple[bytes, str]:
         cfg = self._page.current_config()
         base = _normalize_remote_url(cfg.get("remote_url") or DEFAULT_REMOTE_URL)
-        data = _fetch_bytes(base, timeout=20.0)
-        if b"<html" not in data[:4096].lower():
-            raise RuntimeError(f"Unexpected response from {base}")
-        cache_path = _cache_html_path()
-        part = cache_path + ".part"
-        with open(part, "wb") as f:
-            f.write(data)
-        os.replace(part, cache_path)
-        with open(_cache_sha_path(), "w", encoding="utf-8") as f:
-            f.write(hashlib.sha256(data).hexdigest())
-        return data
+        meta = json.loads(_fetch_bytes(base + "version.json", timeout=4.0, max_bytes=8192))
+        expected = meta.get("sha256", "")
+        if not re.fullmatch(r"[a-f0-9]{64}", expected):
+            raise RuntimeError("Missing update checksum.")
+        cache = Path(_cache_html_path())
+        if not refresh and cache.is_file() and cache.stat().st_size <= MAX_HTML_BYTES:
+            raw = cache.read_bytes()
+            if hashlib.sha256(raw).hexdigest() == expected:
+                return raw, "cache"
+        raw = _fetch_bytes(base, timeout=20.0)
+        if b"<html" not in raw[:4096].lower() or hashlib.sha256(raw).hexdigest() != expected:
+            raise RuntimeError("Studio update checksum or format mismatch.")
+        part = cache.with_suffix(".part")
+        part.write_bytes(raw)
+        part.replace(cache)
+        Path(_cache_sha_path()).write_text(expected, encoding="ascii")
+        return raw, "remote"
 
     def get_patched_html(self, force_refresh: bool = False) -> bytes:
         with self._lock:
-            cache_path = _cache_html_path()
-            if force_refresh:
-                try:
-                    raw = self._fetch_remote()
-                    self._cached_source = "remote"
-                    self._cached_patched_bytes = self._patch(raw)
-                    return self._cached_patched_bytes
-                except Exception:
-                    if os.path.isfile(cache_path):
-                        self._cached_source = "cache-offline"
-                        self._cached_patched_bytes = self._patch(open(cache_path, "rb").read())
-                        return self._cached_patched_bytes
-                    if os.path.isfile(LOCAL_ASSETS_HTML):
-                        self._cached_source = "local-offline"
-                        self._cached_patched_bytes = self._patch(open(LOCAL_ASSETS_HTML, "rb").read())
-                        return self._cached_patched_bytes
+            if self._cached_patched_bytes is not None and not force_refresh:
+                return self._cached_patched_bytes
+            try:
+                raw, source = self._load_verified(force_refresh)
+            except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+                if force_refresh:
+                    # Keep the running page and let the host report the failed refresh.
                     raise
-
-            if self._cached_patched_bytes is not None:
-                return self._cached_patched_bytes
-
-            # 1. Try Cloudflare Pages version.json check once per session
-            if not self._startup_checked:
-                self._startup_checked = True
-                try:
-                    cfg = self._page.current_config()
-                    base = _normalize_remote_url(cfg.get("remote_url") or DEFAULT_REMOTE_URL)
-                    meta = json.loads(_fetch_bytes(base + "version.json", timeout=4.0, max_bytes=8192).decode("utf-8"))
-                    remote_sha = str(meta.get("sha256") or "").strip()
-                    local_sha = open(_cache_sha_path(), "r", encoding="utf-8").read().strip() if os.path.isfile(_cache_sha_path()) else ""
-                    if remote_sha and remote_sha != local_sha:
-                        raw = self._fetch_remote()
-                        self._cached_source = "remote-auto"
-                        self._cached_patched_bytes = self._patch(raw)
-                        return self._cached_patched_bytes
-                except Exception:
-                    pass
-
-            # 2. Cached Cloudflare copy
-            if os.path.isfile(cache_path):
-                self._cached_source = "cache"
-                self._cached_patched_bytes = self._patch(open(cache_path, "rb").read())
-                return self._cached_patched_bytes
-
-            # 3. Bundled offline fallback (assets/KeyGen-EU.html)
-            if os.path.isfile(LOCAL_ASSETS_HTML):
-                self._cached_source = "local"
-                self._cached_patched_bytes = self._patch(open(LOCAL_ASSETS_HTML, "rb").read())
-                return self._cached_patched_bytes
-
-            # 4. Direct remote fetch
-            raw = self._fetch_remote()
-            self._cached_source = "remote"
+                if Path(LOCAL_ASSETS_HTML).is_file():
+                    raw, source = Path(LOCAL_ASSETS_HTML).read_bytes(), "local-offline"
+                else:
+                    cache = Path(_cache_html_path())
+                    if not cache.is_file() or cache.stat().st_size > MAX_HTML_BYTES:
+                        raise
+                    raw, source = cache.read_bytes(), "cache-offline"
+                    if hashlib.sha256(raw).hexdigest() != Path(_cache_sha_path()).read_text().strip():
+                        raise RuntimeError("Offline cache failed validation.")
+            self._cached_source = source
             self._cached_patched_bytes = self._patch(raw)
             return self._cached_patched_bytes
 
@@ -932,6 +922,7 @@ def _build_wrapper_html(port: int) -> str:
 
   window.addEventListener("message", (ev) => {{
     const d = ev.data || {{}};
+    if (ev.source !== frame.contentWindow || ev.origin !== "http://127.0.0.1:{port}") return;
     if (d.source !== "keygen-studio-bridge") return;
     if (d.event === "bridge_ready") {{
       loaded = true;
@@ -1017,7 +1008,7 @@ if orca is not None and hasattr(orca, "pages") and hasattr(orca.pages, "PagesPlu
         def __init__(self):
             super().__init__()
             self._lock = threading.Lock()
-            self._cfg = dict(DEFAULT_CONFIG)
+            self._cfg = {}  # Only overrides made during the current session.
             self._server = _LocalStudioServer(self)
 
         def get_name(self):
@@ -1027,7 +1018,7 @@ if orca is not None and hasattr(orca, "pages") and hasattr(orca.pages, "PagesPlu
             try:
                 icon_path = os.path.join(_storage_root(), "keygen_eu_icon.svg")
                 raw = FAVICON_SVG.encode("utf-8")
-                if not os.path.isfile(icon_path) or open(icon_path, "rb").read() != raw:
+                if not os.path.isfile(icon_path) or Path(icon_path).read_bytes() != raw:
                     with open(icon_path, "wb") as f:
                         f.write(raw)
                 return icon_path

@@ -1,5 +1,10 @@
+import hashlib
 import json
+from pathlib import Path
 import os
+import runpy
+import sys
+from types import SimpleNamespace
 import tempfile
 import unittest
 import urllib.error
@@ -20,6 +25,20 @@ class FakePage:
 
 
 class KeyGenPluginTests(unittest.TestCase):
+    def test_saved_settings_survive_reopening(self):
+        class Base:
+            def get_config(self):
+                return {"auto_load_into_plate": False, "output_dir": "local-folder"}
+
+        host = SimpleNamespace(pages=SimpleNamespace(PagesPluginCapabilityBase=Base),
+                               plugin=lambda cls: cls, base=object)
+        with patch.dict(sys.modules, {"orca": host}):
+            page = runpy.run_path(plugin.__file__)["KeyGenEUStudioPage"]()
+        self.assertFalse(page.current_config()["auto_load_into_plate"])
+        self.assertEqual(page.current_config()["output_dir"], "local-folder")
+        page.on_message({"command": "set_auto_load", "enabled": True})
+        self.assertTrue(page.current_config()["auto_load_into_plate"])
+
     def test_url_allowlist(self):
         self.assertEqual(
             plugin._normalize_remote_url("https://keygen-eu.pages.dev/foo"),
@@ -64,10 +83,45 @@ class KeyGenPluginTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             plugin.flipper_read_keycopy_file("/ext/subghz/secret.sub")
 
-    def test_local_http_server_and_stl_upload(self):
+    def test_flipper_filename_and_error_handling(self):
+        folder = plugin.KEYCOPY_DIRS[0] + "/"
+        with patch.object(plugin, "_run_flipper_cli", return_value=("USB", "Storage error: missing")) as cli:
+            for name in ("sub/entry.keycopy", "../entry.keycopy", "x.txt", "a\\b.keycopy",
+                         "file.keycopy\nhelp.keycopy", 'quote".keycopy'):
+                with self.assertRaises(RuntimeError):
+                    plugin.flipper_read_keycopy_file(folder + name)
+            cli.assert_not_called()
+            with self.assertRaises(RuntimeError):
+                plugin.flipper_read_keycopy_file(folder + "Missing file.keycopy")
+            cli.assert_called_once_with('storage read "' + folder + 'Missing file.keycopy"')
+
+    def test_verify_bundle_before_caching(self):
+        raw = b"<html>verified</html>"
+        meta = json.dumps({"sha256": hashlib.sha256(raw).hexdigest()}).encode()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(plugin, "_storage_root", return_value=tmp):
+            srv = plugin._LocalStudioServer(FakePage(tmp))
+            with patch.object(plugin, "_fetch_bytes", side_effect=[meta, b"<html>wrong</html>"]):
+                self.assertNotIn(b"<html>wrong", srv.get_patched_html())
+                self.assertFalse(Path(plugin._cache_html_path()).exists())
+            with patch.object(plugin, "_fetch_bytes", side_effect=[meta, raw]):
+                self.assertIn(b"<html>verified", srv.get_patched_html(force_refresh=True))
+            cache = Path(plugin._cache_html_path())
+            self.assertEqual(cache.read_bytes(), raw)
+            cache.write_bytes(b"<html>bad cache</html>")
+            with patch.object(plugin, "_fetch_bytes", side_effect=[meta, raw]):
+                other = plugin._LocalStudioServer(FakePage(tmp))
+                self.assertIn(b"<html>verified", other.get_patched_html())
+            with patch.object(plugin, "_fetch_bytes", side_effect=OSError("offline")):
+                offline = plugin._LocalStudioServer(FakePage(tmp))
+                self.assertIn(b'id="manual-canvas"', offline.get_patched_html())
+
+    @patch.object(plugin, "_fetch_bytes", side_effect=OSError("offline"))
+    def test_local_http_server_and_stl_upload(self, _fetch):
         with tempfile.TemporaryDirectory() as tmp:
             srv = plugin._LocalStudioServer(FakePage(tmp))
             port = srv.ensure_started()
+            self.addCleanup(srv._httpd.server_close)
+            self.addCleanup(srv._httpd.shutdown)
 
             html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
             self.assertIn("KeyGen EU Studio", html)
@@ -84,6 +138,15 @@ class KeyGenPluginTests(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["filename"], "ABUS_C83_3-5-2-6-4.stl")
             self.assertTrue(os.path.isfile(os.path.join(tmp, "ABUS_C83_3-5-2-6-4.stl")))
+            for name, origin in [("bad.exe", f"http://127.0.0.1:{port}"), ("extra.stl", "https://example.org")]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/load_model?name={name}",
+                    data=b"test", headers={"Origin": origin})
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertIn(err.exception.code, (400, 403))
+                err.exception.close()
+                self.assertFalse(os.path.exists(os.path.join(tmp, name)))
 
 
 if __name__ == "__main__":

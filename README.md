@@ -4,10 +4,14 @@ Single-file OrcaSlicer / OrcaMCP 2.5+ Hub Pages plugin for **[KeyGen EU Studio](
 
 ## Features
 
-- Embeds **KeyGen EU Studio** (38 US & DACH/EU key profiles) directly as a tab inside OrcaSlicer.
-- **Direct Flipper Zero USB Import inside OrcaSlicer:** Zero-dependency Python serial bridge automatically detects your connected Flipper Zero (`VID_0483&PID_5740`) and lists/reads `.keycopy` files from `/ext/apps_data/key_copier_eu` and `/ext/apps_data/key_copier`.
+- Embeds **KeyGen EU Studio** (77 fixed profiles and 13 adjustable templates) directly as a tab inside OrcaSlicer.
+- **Direct Flipper Zero USB Import inside OrcaSlicer:** The Python serial bridge automatically detects your connected Flipper Zero (`VID_0483&PID_5740`) and lists/reads `.keycopy` files from `/ext/apps_data/key_copier_eu` and `/ext/apps_data/key_copier`.
 - **One-Click Build Plate Handoff:** Clicking **Send STL to Plate** saves the generated `.stl` and loads it straight onto the active OrcaSlicer Prepare build plate.
 - **Cloudflare Pages Auto-Update + Offline Fallback:** Pulls updates automatically via `version.json` from `https://keygen-eu.pages.dev/` (configurable in plugin settings) and includes a bundled offline copy in `assets/KeyGen-EU.html`.
+
+Studio v1.2.0 reads .keycopy v1 and v2 from Key Copier EU v1.1. Templates require your own measurements. Camera and photo analysis runs locally. Save models and measurement files in a private folder. The plugin checks updates against the published SHA-256 digest and falls back to the bundled studio offline. Only configure a Pages project you control and trust.
+
+The Windows USB bridge uses built-in APIs. Other platforms require pyserial for direct serial access. File import also works without USB.
 
 ## Installation
 
