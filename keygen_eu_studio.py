@@ -6,7 +6,7 @@
 # name = "KeyGen EU Studio"
 # description = "3D Parametric Key Generator Studio for Flipper Zero Key Copier EU (38 US/DACH/EU profiles, direct Flipper USB .keycopy import, one-click STL build plate handoff)."
 # author = "noweheere"
-# version = "1.0.0"
+# version = "1.1.0"
 # ///
 """KeyGen EU Studio — Single-file OrcaSlicer Hub Pages plugin by noweheere.
 
@@ -48,7 +48,7 @@ except ImportError:  # Allow standalone unit testing outside OrcaSlicer host
 
 
 PLUGIN_TAG = "KeyGen EU Studio"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 DEFAULT_REMOTE_URL = "https://keygen-eu.pages.dev/"
 ALLOWED_HOST_SUFFIXES = (".pages.dev",)
 ALLOWED_EXTERNAL_URLS = frozenset({
@@ -904,7 +904,7 @@ def _build_wrapper_html(port: int) -> str:
 </style>
 </head>
 <body>
-  <iframe id="studio-frame" src="about:blank"></iframe>
+  <iframe id="studio-frame" src="about:blank" allow="camera; clipboard-write"></iframe>
   <div id="boot-overlay" class="overlay">
     <img src="{FAVICON_DATA_URI}" width="44" height="44" style="border-radius:10px;" />
     <div class="spinner"></div>
