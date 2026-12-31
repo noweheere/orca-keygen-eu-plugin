@@ -9,7 +9,9 @@ Single-file OrcaSlicer / OrcaMCP 2.5+ Hub Pages plugin for **[KeyGen EU Studio](
 - **One-Click Build Plate Handoff:** Clicking **Send STL to Plate** saves the generated `.stl` and loads it straight onto the active OrcaSlicer Prepare build plate.
 - **Cloudflare Pages Auto-Update + Offline Fallback:** Pulls updates automatically via `version.json` from `https://keygen-eu.pages.dev/` (configurable in plugin settings) and includes a bundled offline copy in `assets/KeyGen-EU.html`.
 
-Studio v1.2.0 reads .keycopy v1 and v2 from Key Copier EU v1.1. Templates require your own measurements. Camera and photo analysis runs locally. Save models and measurement files in a private folder. The plugin checks updates against the published SHA-256 digest and falls back to the bundled studio offline. Only configure a Pages project you control and trust.
+Studio v1.3.0 reads .keycopy v1 and v2 from Key Copier EU v1.1. Templates require your own measurements. Camera and photo analysis runs locally. Save models and measurement files in a private folder. The plugin checks updates against the published SHA-256 digest and falls back to the bundled studio offline. Only configure a Pages project you control and trust.
+
+Use **Local references** to remember familiar key heads. A match suggests a brand. Check the actual model and dimensions yourself. Export your library to retain changes across plugin sessions. On Windows, you can place the exported file at `%LOCALAPPDATA%\KeyGenEUStudio\heads.json` to load it at startup. The plugin reads it only for the local Studio tab when the running build matches the bundled HTML. If Studio has updated independently, import the file manually or install the matching plugin release. Keep this file private.
 
 The Windows USB bridge uses built-in APIs. Other platforms require pyserial for direct serial access. File import also works without USB.
 

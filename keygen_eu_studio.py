@@ -6,7 +6,7 @@
 # name = "KeyGen EU Studio"
 # description = "3D Parametric Key Generator Studio for Flipper Zero Key Copier EU (77 fixed profiles and 13 adjustable templates, direct Flipper USB .keycopy import, one-click STL build plate handoff)."
 # author = "noweheere"
-# version = "1.2.0"
+# version = "1.3.0"
 # ///
 """KeyGen EU Studio — Single-file OrcaSlicer Hub Pages plugin by noweheere.
 
@@ -31,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socketserver
 import ssl
 import subprocess
@@ -49,7 +50,7 @@ except ImportError:  # Allow standalone unit testing outside OrcaSlicer host
 
 
 PLUGIN_TAG = "KeyGen EU Studio"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.3.0"
 DEFAULT_REMOTE_URL = "https://keygen-eu.pages.dev/"
 ALLOWED_HOST_SUFFIXES = (".pages.dev",)
 ALLOWED_EXTERNAL_URLS = frozenset({
@@ -687,6 +688,7 @@ class _LocalStudioServer:
         self._port = 0
         self._cached_patched_bytes: bytes | None = None
         self._cached_source = ""
+        self.session = secrets.token_urlsafe(32)
 
     def ensure_started(self) -> int:
         with self._lock:
@@ -724,7 +726,11 @@ class _LocalStudioServer:
                     if parsed.path in ("/", "/index.html"):
                         try:
                             data = server_ref.get_patched_html(force_refresh=False)
+                            if qs.get("session") == [server_ref.session]:
+                                data = server_ref._with_local_heads(data)
                             self.send_response(200)
+                            self.send_header("Referrer-Policy", "no-referrer")
+                            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'")
                             self.send_header("Content-Type", "text/html; charset=utf-8")
                             self.send_header("Content-Length", str(len(data)))
                             self.send_header("Cache-Control", "no-store")
@@ -798,6 +804,9 @@ class _LocalStudioServer:
                         root = _output_root(cfg)
                         fname = _sanitize_filename((qs.get("name") or ["key.stl"])[0])
                         allowed = (".stl", ".3mf", ".obj") if parsed.path == "/api/load_model" else (".keycopy", ".scad")
+                        if (parsed.path == "/api/save_file" and length <= 500000 and
+                                re.fullmatch(r"keygen-heads-[a-z0-9]+\.json", fname)):
+                            allowed = (".json",)
                         if not fname.lower().endswith(allowed) or len(body) != length:
                             self._send_json({"ok": False, "error": "Invalid export."}, 400)
                             return
@@ -824,6 +833,28 @@ class _LocalStudioServer:
             self._port = self._httpd.server_address[1]
             threading.Thread(target=self._httpd.serve_forever, name="KeyGenEUServer", daemon=True).start()
             return self._port
+
+    def _with_local_heads(self, data: bytes) -> bytes:
+        # Personalize only the bundled build for this WebView. Keep both caches generic.
+        local = os.environ.get("LOCALAPPDATA")
+        marker = b'<script id="local-heads" type="application/json">[]</script>'
+        if not local or data.count(marker) != 1:
+            return data
+        path = Path(local) / "KeyGenEUStudio" / "heads.json"
+        try:
+            if not path.is_file() or path.stat().st_size > 500000:
+                return data
+            trusted = self._patch(Path(LOCAL_ASSETS_HTML).read_bytes())
+            if data.replace(b"\r\n", b"\n") != trusted.replace(b"\r\n", b"\n"):
+                return data
+            refs = json.loads(path.read_bytes())
+            if not isinstance(refs, list) or not 1 <= len(refs) <= 12:
+                return data
+            payload = json.dumps(refs, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+            payload = payload.replace("<", r"\u003c").encode("ascii")
+            return data.replace(marker, marker.replace(b"[]", payload), 1)
+        except (OSError, ValueError, RecursionError):
+            return data
 
     def _patch(self, raw_html: bytes) -> bytes:
         text = raw_html.decode("utf-8", errors="replace")
@@ -878,7 +909,7 @@ class _LocalStudioServer:
             return self._cached_patched_bytes
 
 
-def _build_wrapper_html(port: int) -> str:
+def _build_wrapper_html(port: int, session: str) -> str:
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -914,7 +945,7 @@ def _build_wrapper_html(port: int) -> str:
     try {{ if (frame.contentWindow) frame.contentWindow.postMessage(Object.assign({{ target: "keygen-studio-bridge" }}, obj), "*"); }} catch (e) {{}}
   }}
   function loadFrame() {{
-    frame.src = "http://127.0.0.1:{port}/?t=" + Date.now();
+    frame.src = "http://127.0.0.1:{port}/?session={session}&t=" + Date.now();
     setTimeout(() => {{
       if (!loaded) {{ loaded = true; overlay.classList.add("hidden"); }}
     }}, 2000);
@@ -941,7 +972,7 @@ def _build_wrapper_html(port: int) -> str:
         if (msg.ok) loadFrame();
       }} else if (msg.command === "refreshed") {{
         if (msg.ok) {{
-          frame.src = "http://127.0.0.1:{port}/?t=" + Date.now();
+          frame.src = "http://127.0.0.1:{port}/?session={session}&t=" + Date.now();
           setTimeout(() => pushToFrame({{ command: "orca_toast", text: "✓ Studio updated from Cloudflare Pages!", kind: "ok" }}), 600);
         }} else {{
           pushToFrame({{ command: "orca_toast", text: "Offline — kept local Studio copy.", kind: "err" }});
@@ -1049,7 +1080,7 @@ if orca is not None and hasattr(orca, "pages") and hasattr(orca.pages, "PagesPlu
 
         def get_ui(self):
             port = self._server.ensure_started()
-            return _build_wrapper_html(port)
+            return _build_wrapper_html(port, self._server.session)
 
         def _post(self, payload: dict) -> None:
             try:

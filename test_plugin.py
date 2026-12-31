@@ -25,6 +25,53 @@ class FakePage:
 
 
 class KeyGenPluginTests(unittest.TestCase):
+    @patch.object(plugin, "_fetch_bytes", side_effect=OSError("offline"))
+    def test_only_the_local_wrapper_can_load_personal_references(self, _fetch):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            root = Path(tmp) / "KeyGenEUStudio"
+            root.mkdir()
+            refs = root / "heads.json"
+            refs.write_text('[{"maker":"Fixture</script>"}]', encoding="utf-8")
+            srv = plugin._LocalStudioServer(FakePage(tmp))
+            port = srv.ensure_started()
+            self.addCleanup(srv._httpd.server_close)
+            self.addCleanup(srv._httpd.shutdown)
+            base = f"http://127.0.0.1:{port}/"
+
+            def read(query):
+                with urllib.request.urlopen(base + query, timeout=5) as response:
+                    return response.read()
+
+            self.assertNotIn(b"Fixture", read(""))
+            self.assertNotIn(b"Fixture", read("?session=wrong"))
+            private = "?session=" + srv.session
+            self.assertIn(private, plugin._build_wrapper_html(port, srv.session))
+            html = read(private)
+            self.assertIn(b"Fixture\\u003c/script>", html)
+            self.assertNotIn(b"Fixture</script>", html)
+            self.assertNotIn(b"Fixture", srv.get_patched_html())
+            with patch.object(plugin, "LOCAL_ASSETS_HTML", __file__):
+                self.assertNotIn(b"Fixture", read(private))
+            refs.write_text("invalid", encoding="utf-8")
+            self.assertEqual(read(private), read(""))
+
+    def test_export_reference_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = plugin._LocalStudioServer(FakePage(tmp))
+            port = srv.ensure_started()
+            self.addCleanup(srv._httpd.server_close)
+            self.addCleanup(srv._httpd.shutdown)
+            url = f"http://127.0.0.1:{port}/api/save_file?name="
+            for name in ("unrelated.json", "keygen-heads-.json"):
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    urllib.request.urlopen(url + name, data=b"[]", timeout=5)
+                self.assertEqual(err.exception.code, 400)
+                err.exception.close()
+            name = "keygen-heads-xyz42.json"
+            with urllib.request.urlopen(url + name, data=b"[]", timeout=5) as res:
+                self.assertTrue(json.load(res)["ok"])
+            self.assertEqual(Path(tmp, name).read_bytes(), b"[]")
+
     def test_saved_settings_survive_reopening(self):
         class Base:
             def get_config(self):
